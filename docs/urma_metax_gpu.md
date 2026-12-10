@@ -8,7 +8,7 @@ insmod udma.ko gpu_vendor=metax
 insmod udma_metax_p2p_bridge.ko
 ```
 
-用户态 ABI **不变**：`urma_seg_cfg_t.is_gpu_seg` → `struct udma_register_seg_ucmd { is_gpu_seg, reserved }`，走 `udrv_data`。`reserved` 必须保持 0，不要塞 vendor id。
+PeerMem 继续通过 `udrv_data` 传递 `urma_seg_cfg_t.is_gpu_seg`，原有 `udma_register_seg_ucmd` 布局保持不变，`reserved` 保持 0。
 
 ## perftest
 
@@ -28,6 +28,18 @@ MACA Proxy 通过主机内存中转。URMA 注册 Host shadow，MACA 在 GPU 与
 ```bash
 urma_perftest write_bw_gpu --gpu-mode=proxy --gpu-runtime=maca --gpu-device=0 -d <ub_dev>
 ```
+
+### DMA-BUF
+
+构建 `urma_perftest` 时给 CMake 传入 `-DPERFTEST_MACA_DMABUF_INCLUDE_DIR=/opt/maca/include`。运行环境需要可为 UB 设备映射 DMA-BUF 的 MetaX exporter，以及支持 DMA-BUF 段注册的 UDMA 驱动。
+
+```bash
+urma_perftest write_bw_gpu --gpu-mode=dmabuf --gpu-runtime=maca --gpu-device=0 -I 0 -d <ub_dev>
+```
+
+Perftest 从 MACA 导出显存 FD，由 `urma_register_seg_dmabuf()` 传入 FD 和偏移。导出或注册失败会终止测试。注册成功后，日志会显示 `memory=gpu vendor=metax mode=dmabuf` 及 FD、偏移和长度。
+
+DMA-BUF 写测试使用 `-I 0`，避免 UDMA 按 inline WQE 从 CPU 读取显存地址。
 
 ## gdr-verify（读 GPU 内容）
 
