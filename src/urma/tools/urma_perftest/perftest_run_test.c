@@ -1686,6 +1686,12 @@ static int set_metax_staging_device(void)
     return ret;
 }
 
+static bool is_maca_proxy_buffer(const perftest_gpu_buffer_t *buf)
+{
+    return buf != NULL && buf->strategy == PERFTEST_GPU_ALLOC_HOST_PROXY &&
+           buf->runtime == PERFTEST_GPU_RUNTIME_MACA;
+}
+
 static void *run_write_lat_duplex(void *arg)
 {
     perftest_thread_arg_t *arg_typed = arg;
@@ -1700,7 +1706,7 @@ static void *run_write_lat_duplex(void *arg)
     uint64_t rid = run_ctx->rid;
     //get GPU proxy memory, gbuf has the GPU memory, local buffer is shadow memory
     perftest_gpu_buffer_t *gbuf = perftest_ctx_gpu_buf(ctx, cfg, id);
-    if (gbuf != NULL && gbuf->proxy_metax) {
+    if (is_maca_proxy_buffer(gbuf)) {
         if (perftest_gpu_proxy_stages() && set_metax_staging_device() != 0) {
             (void)fprintf(stderr, "Failed to set MetaX device for proxy latency\n");
             return arg;
@@ -2232,12 +2238,18 @@ int run_atomic_lat(perftest_context_t *ctx, perftest_config_t *cfg)
     return run_read_lat(ctx, cfg);
 }
 
-static int set_proxy_staging_device(void)
+static int set_bw_proxy_staging_device(perftest_context_t *ctx, const perftest_config_t *cfg)
 {
-    if (perftest_metax_is_loaded()) {
-        return set_metax_staging_device();
+    if (!perftest_gpu_proxy_stages()) {
+        return 0;
     }
-    return perftest_cuda_set_current_ctx();
+    for (uint32_t i = 0; i < cfg->jettys; i++) {
+        if (is_maca_proxy_buffer(perftest_ctx_gpu_buf(ctx, cfg, i))) {
+            return set_metax_staging_device();
+        }
+    }
+    /* The CUDA memcpy wrappers bind their context before copying. */
+    return 0;
 }
 
 static int run_once_bw(perftest_context_t *ctx, perftest_config_t *cfg)
@@ -2260,7 +2272,7 @@ static int run_once_bw(perftest_context_t *ctx, perftest_config_t *cfg)
         return -1;
     }
 
-    if (perftest_gpu_proxy_stages() && set_proxy_staging_device() != 0) {
+    if (set_bw_proxy_staging_device(ctx, cfg) != 0) {
         (void)fprintf(stderr, "Failed to set GPU device for proxy BW staging\n");
         free(cr);
         return -1;
@@ -2726,7 +2738,7 @@ static int run_once_bi_bw(perftest_context_t *ctx, perftest_config_t *cfg)
         posted_per_jetty[i] = (uint32_t)run_ctx->rposted;
     }
 
-    if (perftest_gpu_proxy_stages() && set_proxy_staging_device() != 0) {
+    if (set_bw_proxy_staging_device(ctx, cfg) != 0) {
         (void)fprintf(stderr, "Failed to set GPU device for proxy BW staging\n");
         ret = -1;
         goto cleaning;
@@ -3207,7 +3219,7 @@ static int run_once_bw_infinite(perftest_context_t *ctx, perftest_config_t *cfg)
     cfg->iters = 0;
     cfg->last_iters = 0;
 
-    if (perftest_gpu_proxy_stages() && set_proxy_staging_device() != 0) {
+    if (set_bw_proxy_staging_device(ctx, cfg) != 0) {
         (void)fprintf(stderr, "Failed to set GPU device for proxy BW staging\n");
         g_perftest_ctx->infinite_print = false;
         (void)pthread_join(print_thread, NULL);

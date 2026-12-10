@@ -2,14 +2,13 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved.
  *
- * GPU alloc fallbacks for --gpu-mode={direct,peermem,proxy,none}.
- * CUDA/GDRCopy are loaded via dlopen (no link-time CUDA/gdrcopy deps).
+ * GPU buffer allocation and host fallback for urma_perftest.
+ * CUDA, MACA and GDRCopy are loaded at runtime.
  */
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include <dlfcn.h>
 #include <errno.h>
 #include <malloc.h>
 #include <stdio.h>
@@ -101,52 +100,39 @@ static int setup_cpu_flag_access(perftest_gpu_buffer_t *out)
 }
 
 static perftest_gpu_mode_t g_gpu_mode = PERFTEST_GPU_MODE_NONE;
+static perftest_gpu_runtime_t g_gpu_runtime = PERFTEST_GPU_RUNTIME_AUTO;
 static int g_gpu_dev_id;
-
-void perftest_gpu_set_mode(perftest_gpu_mode_t m)
-{
-    g_gpu_mode = m;
-    GA_LOG("mode = %s", perftest_gpu_mode_name(m));
-}
-
-void perftest_gpu_set_device_id(int dev_id)
-{
-    g_gpu_dev_id = (dev_id < 0) ? 0 : dev_id;
-    GA_LOG("device_id = %d", g_gpu_dev_id);
-}
 
 int perftest_gpu_get_device_id(void)
 {
     return g_gpu_dev_id;
 }
 
-perftest_gpu_mode_t perftest_gpu_get_mode(void)
-{
-    return g_gpu_mode;
-}
+static const char *const g_mode_names[] = {
+    [PERFTEST_GPU_MODE_NONE] = "none",
+    [PERFTEST_GPU_MODE_PROXY] = "proxy",
+    [PERFTEST_GPU_MODE_PROXY_PURE] = "proxy_pure",
+    [PERFTEST_GPU_MODE_PEERMEM] = "peermem",
+    [PERFTEST_GPU_MODE_DIRECT] = "direct",
+    [PERFTEST_GPU_MODE_DMABUF] = "dmabuf",
+};
 
 const char *perftest_gpu_mode_name(perftest_gpu_mode_t m)
 {
-    switch (m) {
-        case PERFTEST_GPU_MODE_NONE:       return "none";
-        case PERFTEST_GPU_MODE_PROXY:      return "proxy";
-        case PERFTEST_GPU_MODE_PROXY_PURE: return "proxy_pure";
-        case PERFTEST_GPU_MODE_PEERMEM:    return "peermem";
-        case PERFTEST_GPU_MODE_DIRECT:     return "direct";
-        case PERFTEST_GPU_MODE_METAX:      return "metax";
-        default:                            return "?";
-    }
+    return (unsigned)m < sizeof(g_mode_names) / sizeof(g_mode_names[0]) ? g_mode_names[m] : "?";
 }
 
 int perftest_gpu_mode_from_string(const char *s, perftest_gpu_mode_t *out)
 {
-    if (s == NULL || out == NULL) return -1;
-    if (strcmp(s, "none")       == 0) { *out = PERFTEST_GPU_MODE_NONE;       return 0; }
-    if (strcmp(s, "proxy")      == 0) { *out = PERFTEST_GPU_MODE_PROXY;      return 0; }
-    if (strcmp(s, "proxy_pure") == 0) { *out = PERFTEST_GPU_MODE_PROXY_PURE; return 0; }
-    if (strcmp(s, "peermem")    == 0) { *out = PERFTEST_GPU_MODE_PEERMEM;    return 0; }
-    if (strcmp(s, "direct")     == 0) { *out = PERFTEST_GPU_MODE_DIRECT;     return 0; }
-    if (strcmp(s, "metax")      == 0) { *out = PERFTEST_GPU_MODE_METAX;      return 0; }
+    if (s == NULL || out == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(g_mode_names) / sizeof(g_mode_names[0]); i++) {
+        if (strcmp(s, g_mode_names[i]) == 0) {
+            *out = (perftest_gpu_mode_t)i;
+            return 0;
+        }
+    }
     return -1;
 }
 
@@ -180,7 +166,7 @@ const char *perftest_gpu_alloc_strategy_name(perftest_gpu_alloc_strategy_t s)
     }
 }
 
-/* --gpu-mode=direct: cuMemAlloc + dma-buf fd (register_seg_dmabuf may still fail). */
+/* Legacy direct mode exports an FD, then registers the device VA via PeerMem. */
 static int try_alloc_gdr(size_t size, size_t alignment,
                          perftest_gpu_buffer_t *out)
 {
@@ -199,7 +185,7 @@ static int try_alloc_gdr(size_t size, size_t alignment,
         GA_LOG("FAIL: libcuda not available");
         return -1;
     }
-    if (perftest_cuda_ctx_create(0) != 0) {
+    if (perftest_cuda_ctx_create(g_gpu_dev_id) != 0) {
         GA_LOG("FAIL: cuCtxCreate");
         return -1;
     }
@@ -220,6 +206,7 @@ static int try_alloc_gdr(size_t size, size_t alignment,
     out->dmabuf_fd = fd;
     out->dmabuf_offset = off;
     out->strategy = PERFTEST_GPU_ALLOC_GDR;
+    out->runtime = PERFTEST_GPU_RUNTIME_CUDA;
     if (setup_cpu_flag_access(out) != 0) {
         close(fd);
         perftest_cuda_mem_free(dptr);
@@ -281,7 +268,7 @@ static int try_alloc_peermem(size_t size, size_t alignment,
         return -1;
     }
     */
-    if (perftest_cuda_ctx_create(0) != 0) {
+    if (perftest_cuda_ctx_create(g_gpu_dev_id) != 0) {
         GA_LOG("FAIL: cuCtxCreate");
         return -1;
     }
@@ -303,6 +290,7 @@ static int try_alloc_peermem(size_t size, size_t alignment,
     out->size = alloc_size;
     out->dmabuf_fd = -1;
     out->strategy = PERFTEST_GPU_ALLOC_PEERMEM;
+    out->runtime = PERFTEST_GPU_RUNTIME_CUDA;
     if (setup_cpu_flag_access(out) != 0) {
         (void)perftest_cuda_mem_free(dptr);
         memset(out, 0, sizeof(*out));
@@ -317,7 +305,7 @@ static int try_alloc_peermem(size_t size, size_t alignment,
 /* Kernel MetaX acquire_mem aligns to PAGE_SIZE, not NVIDIA 64KB. */
 #define PERFTEST_METAX_SEG_ALIGN ((size_t)4096u)
 
-/* --gpu-mode=metax: MACA mcMalloc GPU VA; kernel pins via gpu_vendor=metax. */
+/* MetaX PeerMem: MACA mcMalloc GPU VA; kernel selects the MetaX bridge. */
 static int try_alloc_metax(size_t size, size_t alignment,
                            perftest_gpu_buffer_t *out)
 {
@@ -349,6 +337,7 @@ static int try_alloc_metax(size_t size, size_t alignment,
     out->size = alloc_size;
     out->dmabuf_fd = -1;
     out->strategy = PERFTEST_GPU_ALLOC_METAX;
+    out->runtime = PERFTEST_GPU_RUNTIME_MACA;
     if (setup_cpu_flag_access(out) != 0) {
         (void)perftest_metax_mem_free(dptr);
         memset(out, 0, sizeof(*out));
@@ -375,8 +364,7 @@ static int try_alloc_host_proxy(size_t size, size_t alignment,
         return -1;
     }
 
-    const char *backend = getenv("PERFTEST_PROXY_BACKEND");
-    if (backend != NULL && strcmp(backend, "metax") == 0) {
+    if (g_gpu_runtime == PERFTEST_GPU_RUNTIME_MACA) {
         if (perftest_metax_loader_init() != 0 ||
             perftest_metax_set_device(g_gpu_dev_id) != 0 ||
             perftest_metax_mem_alloc(size, &gpu_ptr) != 0) {
@@ -395,7 +383,7 @@ static int try_alloc_host_proxy(size_t size, size_t alignment,
         out->size = size;
         out->dmabuf_fd = -1;
         out->strategy = PERFTEST_GPU_ALLOC_HOST_PROXY;
-        out->proxy_metax = 1;
+        out->runtime = PERFTEST_GPU_RUNTIME_MACA;
         GA_LOG("OK: MetaX HOST_PROXY gpu_ptr=%p shadow=%p size=%zu", gpu_ptr, shadow, size);
         return 0;
     }
@@ -409,7 +397,7 @@ static int try_alloc_host_proxy(size_t size, size_t alignment,
     }
 
     if (have_cuda) {
-        if (perftest_cuda_ctx_create(0) != 0) {
+        if (perftest_cuda_ctx_create(g_gpu_dev_id) != 0) {
             GA_LOG("FAIL: cuCtxCreate");
             return -1;
         }
@@ -443,6 +431,7 @@ static int try_alloc_host_proxy(size_t size, size_t alignment,
     out->size = size;
     out->dmabuf_fd = -1;
     out->strategy = PERFTEST_GPU_ALLOC_HOST_PROXY;
+    out->runtime = have_cuda ? PERFTEST_GPU_RUNTIME_CUDA : PERFTEST_GPU_RUNTIME_AUTO;
 
     GA_LOG("OK: gpu_ptr=%p shadow=%p size=%zu have_cuda=%d",
            gpu_ptr, shadow, size, have_cuda);
@@ -469,7 +458,85 @@ static int try_alloc_memalign(size_t size, size_t alignment,
     return 0;
 }
 
-/* Select strategy from --gpu-mode; always fall back to memalign on failure. */
+static const struct {
+    const char *name;
+    const char *vendor;
+    bool (*has_device)(void);
+    int (*alloc_peermem)(size_t size, size_t alignment, perftest_gpu_buffer_t *out);
+} g_gpu_runtimes[] = {
+    [PERFTEST_GPU_RUNTIME_AUTO] = { "auto", "none", NULL, NULL },
+    [PERFTEST_GPU_RUNTIME_CUDA] = { "cuda", "nvidia", perftest_cuda_has_device, try_alloc_peermem },
+    [PERFTEST_GPU_RUNTIME_MACA] = { "maca", "metax", perftest_metax_has_device, try_alloc_metax },
+};
+
+int perftest_gpu_runtime_from_string(const char *s, perftest_gpu_runtime_t *out)
+{
+    if (s == NULL || out == NULL) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(g_gpu_runtimes) / sizeof(g_gpu_runtimes[0]); i++) {
+        if (strcmp(s, g_gpu_runtimes[i].name) == 0) {
+            *out = (perftest_gpu_runtime_t)i;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int perftest_gpu_configure(perftest_gpu_mode_t mode, perftest_gpu_runtime_t runtime, int dev_id)
+{
+    if (mode == PERFTEST_GPU_MODE_DMABUF) {
+        GA_LOG("--gpu-mode=dmabuf is unavailable: URMA DMA-BUF FD import is not implemented");
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    if ((unsigned)mode >= sizeof(g_mode_names) / sizeof(g_mode_names[0]) ||
+        (unsigned)runtime >= sizeof(g_gpu_runtimes) / sizeof(g_gpu_runtimes[0]) || dev_id < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if ((mode == PERFTEST_GPU_MODE_PROXY || mode == PERFTEST_GPU_MODE_PROXY_PURE) &&
+        runtime == PERFTEST_GPU_RUNTIME_AUTO) {
+        const char *backend = getenv("PERFTEST_PROXY_BACKEND");
+        runtime = backend != NULL && strcmp(backend, "metax") == 0 ?
+            PERFTEST_GPU_RUNTIME_MACA : PERFTEST_GPU_RUNTIME_CUDA;
+    }
+    if (mode == PERFTEST_GPU_MODE_DIRECT) {
+        if (runtime != PERFTEST_GPU_RUNTIME_AUTO && runtime != PERFTEST_GPU_RUNTIME_CUDA) {
+            GA_LOG("--gpu-mode=%s requires --gpu-runtime=cuda", perftest_gpu_mode_name(mode));
+            errno = EINVAL;
+            return -1;
+        }
+        runtime = PERFTEST_GPU_RUNTIME_CUDA;
+    }
+    if (mode == PERFTEST_GPU_MODE_PEERMEM && runtime == PERFTEST_GPU_RUNTIME_AUTO) {
+        for (size_t i = 1; i < sizeof(g_gpu_runtimes) / sizeof(g_gpu_runtimes[0]); i++) {
+            if (!g_gpu_runtimes[i].has_device()) {
+                continue;
+            }
+            if (runtime != PERFTEST_GPU_RUNTIME_AUTO) {
+                GA_LOG("multiple GPU runtimes have visible devices (%s, %s). Select --gpu-runtime explicitly",
+                       g_gpu_runtimes[runtime].name, g_gpu_runtimes[i].name);
+                errno = EINVAL;
+                return -1;
+            }
+            runtime = (perftest_gpu_runtime_t)i;
+        }
+        if (runtime == PERFTEST_GPU_RUNTIME_AUTO) {
+            GA_LOG("no supported GPU runtime has visible devices, using host fallback");
+        }
+    }
+
+    g_gpu_mode = mode;
+    g_gpu_runtime = runtime;
+    g_gpu_dev_id = dev_id;
+    GA_LOG("mode=%s runtime=%s device=%d", perftest_gpu_mode_name(mode),
+           g_gpu_runtimes[runtime].name, dev_id);
+    return 0;
+}
+
+/* Legacy GPU paths fall back to memalign when allocation fails. */
 int perftest_gpu_alloc_buffer(size_t size, size_t alignment,
                               perftest_gpu_buffer_t *out)
 {
@@ -496,20 +563,13 @@ int perftest_gpu_alloc_buffer(size_t size, size_t alignment,
             GA_LOG("mode=direct failed, fallback to memalign");
             break;
         case PERFTEST_GPU_MODE_PEERMEM:
-            if (try_alloc_peermem(size, alignment, out) == 0) {
+            if (g_gpu_runtimes[g_gpu_runtime].alloc_peermem != NULL &&
+                g_gpu_runtimes[g_gpu_runtime].alloc_peermem(size, alignment, out) == 0) {
                 GA_LOG("DONE via %s",
                        perftest_gpu_alloc_strategy_name(out->strategy));
                 return 0;
             }
             GA_LOG("mode=peermem failed, fallback to memalign");
-            break;
-        case PERFTEST_GPU_MODE_METAX:
-            if (try_alloc_metax(size, alignment, out) == 0) {
-                GA_LOG("DONE via %s",
-                       perftest_gpu_alloc_strategy_name(out->strategy));
-                return 0;
-            }
-            GA_LOG("mode=metax failed, fallback to memalign");
             break;
         case PERFTEST_GPU_MODE_PROXY:
         case PERFTEST_GPU_MODE_PROXY_PURE:
@@ -524,8 +584,10 @@ int perftest_gpu_alloc_buffer(size_t size, size_t alignment,
                    perftest_gpu_mode_name(g_gpu_mode));
             break;
         case PERFTEST_GPU_MODE_NONE:
-        default:
             break;
+        default:
+            errno = EINVAL;
+            return -1;
     }
 
     if (try_alloc_memalign(size, alignment, out) == 0) {
@@ -552,10 +614,10 @@ int perftest_gpu_stage_to_nic(perftest_gpu_buffer_t *buf, size_t len)
         GA_LOG("FAIL: HOST_PROXY but gpu_ptr/shadow missing");
         return -1;
     }
-    if (buf->proxy_metax) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_MACA) {
         return perftest_metax_memcpy_d2h(buf->addr, buf->gpu_ptr, len);
     }
-    if (perftest_cuda_is_loaded()) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         return perftest_cuda_memcpy_d2h(buf->addr, buf->gpu_ptr, len);
     }
     memcpy(buf->addr, buf->gpu_ptr, len);
@@ -576,10 +638,10 @@ int perftest_gpu_stage_from_nic(perftest_gpu_buffer_t *buf, size_t len)
         GA_LOG("FAIL: HOST_PROXY but gpu_ptr/shadow missing");
         return -1;
     }
-    if (buf->proxy_metax) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_MACA) {
         return perftest_metax_memcpy_h2d(buf->gpu_ptr, buf->addr, len);
     }
-    if (perftest_cuda_is_loaded()) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         return perftest_cuda_memcpy_h2d(buf->gpu_ptr, buf->addr, len);
     }
     memcpy(buf->gpu_ptr, buf->addr, len);
@@ -596,11 +658,11 @@ int perftest_gpu_stage_to_nic_range(perftest_gpu_buffer_t *buf,
         buf->strategy != PERFTEST_GPU_ALLOC_HOST_PROXY)
         return 0;
 
-    if (buf->proxy_metax) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_MACA) {
         return perftest_metax_memcpy_d2h((char *)buf->addr + off,
-                                         (void *)((uintptr_t)buf->gpu_ptr + off), len);
+                                        (void *)((uintptr_t)buf->gpu_ptr + off), len);
     }
-    if (perftest_cuda_is_loaded()) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         return perftest_cuda_memcpy_d2h((char *)buf->addr + off,
                                         (void *)((uintptr_t)buf->gpu_ptr + off),
                                         len);
@@ -620,11 +682,11 @@ int perftest_gpu_stage_from_nic_range(perftest_gpu_buffer_t *buf,
         buf->strategy != PERFTEST_GPU_ALLOC_HOST_PROXY)
         return 0;
 
-    if (buf->proxy_metax) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_MACA) {
         return perftest_metax_memcpy_h2d((void *)((uintptr_t)buf->gpu_ptr + off),
-                                         (char *)buf->addr + off, len);
+                                        (char *)buf->addr + off, len);
     }
-    if (perftest_cuda_is_loaded()) {
+    if (buf->runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         return perftest_cuda_memcpy_h2d((void *)((uintptr_t)buf->gpu_ptr + off),
                                         (char *)buf->addr + off,
                                         len);
@@ -642,6 +704,22 @@ bool perftest_gpu_is_device_va(const perftest_gpu_buffer_t *buf)
     return buf->strategy == PERFTEST_GPU_ALLOC_PEERMEM ||
            buf->strategy == PERFTEST_GPU_ALLOC_GDR ||
            buf->strategy == PERFTEST_GPU_ALLOC_METAX;
+}
+
+perftest_gpu_registration_t perftest_gpu_describe_registration(const perftest_gpu_buffer_t *buf)
+{
+    perftest_gpu_registration_t registration = {
+        .device_va = perftest_gpu_is_device_va(buf),
+        .vendor = buf != NULL ? g_gpu_runtimes[buf->runtime].vendor : "none",
+        .mode = PERFTEST_GPU_MODE_NONE,
+    };
+
+    if (registration.device_va) {
+        registration.mode = PERFTEST_GPU_MODE_PEERMEM;
+    } else if (buf != NULL && buf->strategy == PERFTEST_GPU_ALLOC_HOST_PROXY) {
+        registration.mode = g_gpu_mode;
+    }
+    return registration;
 }
 
 bool perftest_gpu_has_bar_map(const perftest_gpu_buffer_t *buf)
@@ -753,10 +831,10 @@ void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf)
             (void)perftest_metax_mem_free(buf->gpu_ptr);
             break;
         case PERFTEST_GPU_ALLOC_HOST_PROXY:
-            if (buf->proxy_metax) {
+            if (buf->runtime == PERFTEST_GPU_RUNTIME_MACA) {
                 (void)perftest_metax_mem_free(buf->gpu_ptr);
                 free(buf->addr);
-            } else if (perftest_cuda_is_loaded()) {
+            } else if (buf->runtime == PERFTEST_GPU_RUNTIME_CUDA) {
                 perftest_cuda_mem_free(buf->gpu_ptr);
                 perftest_cuda_mem_free_host(buf->addr);
             } else {

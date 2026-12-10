@@ -13,8 +13,7 @@ insmod udma_metax_p2p_bridge.ko
 ## perftest
 
 ```bash
-urma_perftest write_bw_gpu --gpu-mode=metax -d <ub_dev>
-urma_perftest write_bw_gpu --use_metax=0    -d <ub_dev>
+urma_perftest write_bw_gpu --gpu-mode=peermem --gpu-runtime=maca --gpu-device=0 -d <ub_dev>
 ```
 
 - `mcSetDevice` + `mcMalloc`（`dlopen libmcruntime.so`，编译不链 MACA）
@@ -23,6 +22,12 @@ urma_perftest write_bw_gpu --use_metax=0    -d <ub_dev>
 - 没有 MACA 时 fallback `memalign`（与 peermem 无 CUDA 时相同）
 
 库搜索：`PERFTEST_METAX_LIB`、`$MACA_PATH/{lib,lib64}`、`/opt/maca`、`/usr/local/maca`、默认 linker path。
+
+MACA Proxy 通过主机内存中转。URMA 注册 Host shadow，MACA 在 GPU 与 Host shadow 之间搬运。
+
+```bash
+urma_perftest write_bw_gpu --gpu-mode=proxy --gpu-runtime=maca --gpu-device=0 -d <ub_dev>
+```
 
 ## gdr-verify（读 GPU 内容）
 
@@ -40,7 +45,7 @@ make urma_perftest -j
 strings bin/urma_perftest | grep -E "gdr-verify|test GDR write|GPU_RECV_UNWRITTEN"
 ```
 
-跑 `write_lat_gpu --gpu-mode=metax` 时 stderr 应出现：
+跑 `write_lat_gpu --gpu-mode=peermem --gpu-runtime=maca --gpu-device=0` 时 stderr 应出现：
 
 - `[gdr-verify] PERFTEST_ENABLE_GPU_DEBUG=1`
 - `GPU planted "test GDR write"` / `GPU recv prefilled with "GPU_RECV_UNWRITTEN"`
