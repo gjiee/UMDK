@@ -18,6 +18,7 @@ extern "C" {
 #endif
 
 int  perftest_metax_loader_init(void);
+int  perftest_metax_enable_bar_symbols(void);
 void perftest_metax_loader_fini(void);
 int  perftest_metax_is_loaded(void);
 bool perftest_metax_has_device(void);

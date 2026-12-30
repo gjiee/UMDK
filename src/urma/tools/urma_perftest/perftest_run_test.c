@@ -227,7 +227,7 @@ static int write_lat_zero_flags(perftest_context_t *ctx, perftest_config_t *cfg)
         if (perftest_gpu_is_device_va(gbuf)) {
             /* peermem/GDR need a CUDA ctx; metax uses mcMemcpy, no libcuda. */
             if (perftest_gpu_needs_cpu_flag(gbuf) &&
-                perftest_cuda_is_loaded() &&
+                gbuf->runtime == PERFTEST_GPU_RUNTIME_CUDA &&
                 perftest_cuda_set_current_ctx() != 0) {
                 (void)fprintf(stderr, "Failed to init GPU write_lat flags, id:%u\n", i);
                 return -1;
@@ -1712,7 +1712,7 @@ static void *run_write_lat_duplex(void *arg)
             return arg;
         }
     } else if (gbuf != NULL && (gbuf->strategy == PERFTEST_GPU_ALLOC_HOST_PROXY ||
-                              perftest_gpu_needs_cpu_flag(gbuf)) && perftest_cuda_is_loaded()) {
+                              perftest_gpu_needs_cpu_flag(gbuf)) && gbuf->runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         perftest_cuda_set_current_ctx();
     }
 
@@ -1830,7 +1830,7 @@ static int write_lat_gpu_zero_buffer(perftest_gpu_buffer_t *gbuf, void *gpu_va,
         memset(bar, 0, nbytes);
         return 0;
     }
-    if (perftest_cuda_is_loaded() && perftest_cuda_set_current_ctx() != 0) {
+    if (gbuf->runtime == PERFTEST_GPU_RUNTIME_CUDA && perftest_cuda_set_current_ctx() != 0) {
         return -1;
     }
     zeros = calloc(1, nbytes);
@@ -1921,7 +1921,7 @@ static void write_lat_gdr_eye_finish(perftest_context_t *ctx, perftest_config_t 
             continue;
         }
         if (perftest_gpu_needs_cpu_flag(gbuf) &&
-            perftest_cuda_is_loaded() &&
+            gbuf->runtime == PERFTEST_GPU_RUNTIME_CUDA &&
             perftest_cuda_set_current_ctx() != 0) {
             (void)fprintf(stderr,
                 "[gdr-verify] finish: cuCtxSetCurrent failed seg=%u\n", i);

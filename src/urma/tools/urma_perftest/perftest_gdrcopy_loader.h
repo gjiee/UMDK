@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "perftest_gpu_alloc.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,19 +27,16 @@ typedef struct perftest_gdr_mh {
     unsigned long h;
 } perftest_gdr_mh_t;
 
-int  perftest_gdrcopy_loader_init(void);
-void perftest_gdrcopy_loader_fini(void);
-int  perftest_gdrcopy_is_loaded(void);
-
 /*
  * Pin + map a GPU allocation into CPU VA via BAR.
- *   gpu_va/size: device pointer range (prefer 64KB-aligned, as peermem does)
+ *   runtime: vendor of the allocation
+ *   gpu_va/size: device pointer range
  *   out_map_raw: pointer returned by gdr_map (for unmap)
  *   out_cpu_base: CPU pointer corresponding to gpu_va (map + page offset)
  *   out_mh: pin handle for unpin
  * Returns 0 on success.
  */
-int  perftest_gdrcopy_map(void *gpu_va, size_t size,
+int  perftest_gdrcopy_map(perftest_gpu_runtime_t runtime, void *gpu_va, size_t size,
                           void **out_map_raw, void **out_cpu_base,
                           perftest_gdr_mh_t *out_mh);
 int  perftest_gdrcopy_unmap(void *map_raw, size_t size, perftest_gdr_mh_t mh);

@@ -9,7 +9,7 @@
 #include "perftest_gdrcopy_loader.h"
 
 #include <dlfcn.h>
-#include <link.h>
+#include "perftest_metax_loader.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +48,7 @@ typedef int (*pfn_gdr_unmap)(gdr_t g, gdr_mh_t handle, void *va, size_t size);
 
 static void *g_lib;
 static gdr_t g_gdr;
-static int g_loaded;
+static perftest_gpu_runtime_t g_runtime;
 static int g_refcnt;
 
 static pfn_gdr_open g_open;
@@ -66,82 +66,43 @@ static int env_disabled(void)
     return (e != NULL && e[0] == '1' && e[1] == '\0');
 }
 
-static int env_allow_maca_gdrapi(void)
+static int gdrapi_is_maca(const char *path)
 {
-    const char *e = getenv("PERFTEST_ALLOW_MACA_GDRAPI");
+    const char *root = getenv("MACA_PATH");
+    size_t root_len = root == NULL ? 0 : strlen(root);
 
-    return (e != NULL && e[0] == '1' && e[1] == '\0');
+    while (root_len > 0 && root[root_len - 1] == '/')
+        root_len--;
+    return strstr(path, "metax_lib") != NULL || strstr(path, "/maca/") != NULL ||
+        strstr(path, "/maca-") != NULL ||
+        (root_len > 0 && strncmp(path, root, root_len) == 0 && path[root_len] == '/');
 }
 
-static int gdrapi_is_maca(void *lib, const char *hint)
+static void *open_gdrapi(const char *path, perftest_gpu_runtime_t runtime)
 {
-    struct link_map *map = NULL;
-    const char *path = hint;
+    Dl_info info;
+    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *open_symbol;
+    int maca;
 
-    if (lib != NULL && dlinfo(lib, RTLD_DI_LINKMAP, &map) == 0 &&
-        map != NULL && map->l_name != NULL && map->l_name[0] != '\0') {
-        path = map->l_name;
-    }
-    if (env_allow_maca_gdrapi()) {
-        return 0;
-    }
-    if (path != NULL &&
-        (strstr(path, "metax_lib") != NULL ||
-         strstr(path, "/maca/") != NULL ||
-         strstr(path, "/maca-") != NULL)) {
-        return 1;
-    }
-    /* MACA gdrapi pulls mcMemRemap from libmcruntime; NVIDIA gdrcopy does not. */
-    return (lib != NULL && dlsym(lib, "mcMemRemap") != NULL);
-}
-
-/* MACA libgdrapi calls mcMemRemap without a DT_NEEDED entry for libmcruntime. */
-static void preload_mc_runtime(void)
-{
-    static const char *const candidates[] = {
-        "/opt/maca/lib64/libmcruntime.so",
-        "/opt/maca/lib/libmcruntime.so",
-        "libmcruntime.so",
-        NULL,
-    };
-    int i;
-
-    if (!env_allow_maca_gdrapi()) {
-        return;
-    }
-    for (i = 0; candidates[i] != NULL; i++) {
-        void *h = dlopen(candidates[i], RTLD_NOW | RTLD_GLOBAL);
-        if (h != NULL) {
-            GDR_LOG("preloaded %s (mcMemRemap for MACA gdrapi)", candidates[i]);
-            return;
-        }
-    }
-    GDR_LOG("WARN: could not preload libmcruntime; MACA gdrapi will fail");
-}
-
-static void *dlopen_nvidia_gdrapi(const char *path, const char **opened_path)
-{
-    void *lib;
-
-    preload_mc_runtime();
-    (void)dlerror();
-    lib = dlopen(path, RTLD_LAZY);
-    if (lib == NULL) {
+    if (lib == NULL)
         return NULL;
+
+    open_symbol = dlsym(lib, "gdr_open");
+    if (open_symbol != NULL && dladdr(open_symbol, &info) != 0 && info.dli_fname != NULL) {
+        path = info.dli_fname;
     }
-    if (gdrapi_is_maca(lib, path)) {
-        GDR_LOG("skip MACA libgdrapi %s (mcMemRemap ABI, not NVIDIA gdrcopy)",
-                path);
+    maca = gdrapi_is_maca(path) || dlsym(lib, "mcMemRemap") != NULL;
+    if (open_symbol == NULL || maca != (runtime == PERFTEST_GPU_RUNTIME_MACA)) {
+        GDR_LOG("skip %s: does not match %s BAR runtime", path,
+                runtime == PERFTEST_GPU_RUNTIME_MACA ? "MACA" : "CUDA");
         dlclose(lib);
         return NULL;
-    }
-    if (opened_path != NULL) {
-        *opened_path = path;
     }
     return lib;
 }
 
-static void *try_dlopen_gdrapi(const char **opened_path)
+static void *try_dlopen_gdrapi(perftest_gpu_runtime_t runtime)
 {
     /*
      * Default linker path often omits /usr/local/lib (common gdrcopy
@@ -164,46 +125,71 @@ static void *try_dlopen_gdrapi(const char **opened_path)
         "/usr/lib/aarch64-linux-gnu/libgdrapi.so",
         NULL,
     };
+    static const char *const maca_dirs[] = { "/opt/maca", "/usr/local/maca" };
+    static const char *const maca_libs[] = { "lib64", "lib" };
     const char *env = getenv("PERFTEST_GDRCOPY_LIB");
+    const char *maca_root = getenv("MACA_PATH");
     void *lib;
-    int i;
 
     if (env != NULL && env[0] != '\0') {
-        lib = dlopen_nvidia_gdrapi(env, opened_path);
-        if (lib != NULL) {
+        lib = open_gdrapi(env, runtime);
+        if (lib != NULL)
             return lib;
-        }
         GDR_LOG("PERFTEST_GDRCOPY_LIB=%s not usable", env);
     }
 
-    for (i = 0; candidates[i] != NULL; i++) {
-        lib = dlopen_nvidia_gdrapi(candidates[i], opened_path);
-        if (lib != NULL) {
-            return lib;
+    if (runtime == PERFTEST_GPU_RUNTIME_MACA) {
+        for (size_t i = 0; i <= sizeof(maca_dirs) / sizeof(maca_dirs[0]); i++) {
+            const char *root = i == 0 ? maca_root : maca_dirs[i - 1];
+
+            if (root == NULL || root[0] == '\0')
+                continue;
+            for (size_t j = 0; j < sizeof(maca_libs) / sizeof(maca_libs[0]); j++) {
+                for (size_t k = 0; k < 2; k++) {
+                    char path[512];
+                    int n = snprintf(path, sizeof(path), "%s/%s/%s", root, maca_libs[j], candidates[k]);
+
+                    if (n < 0 || (size_t)n >= sizeof(path))
+                        continue;
+                    lib = open_gdrapi(path, runtime);
+                    if (lib != NULL)
+                        return lib;
+                }
+            }
         }
+    }
+
+    for (size_t i = 0; candidates[i] != NULL; i++) {
+        lib = open_gdrapi(candidates[i], runtime);
+        if (lib != NULL)
+            return lib;
     }
     return NULL;
 }
 
-int perftest_gdrcopy_loader_init(void)
+static int perftest_gdrcopy_loader_init(perftest_gpu_runtime_t runtime)
 {
-    const char *opened = NULL;
-
     if (env_disabled()) {
         GDR_LOG("disabled by PERFTEST_DISABLE_GDRCOPY=1");
         return -1;
     }
-    if (g_loaded) {
+    if (runtime != PERFTEST_GPU_RUNTIME_CUDA && runtime != PERFTEST_GPU_RUNTIME_MACA)
+        return -1;
+    if (g_refcnt > 0) {
+        if (g_runtime != runtime)
+            return -1;
         g_refcnt++;
         return 0;
     }
+    if (runtime == PERFTEST_GPU_RUNTIME_MACA && perftest_metax_enable_bar_symbols() != 0) {
+        GDR_LOG("MACA mcMemRemap unavailable");
+        return -1;
+    }
 
-    g_lib = try_dlopen_gdrapi(&opened);
+    g_lib = try_dlopen_gdrapi(runtime);
     if (g_lib == NULL) {
-        GDR_LOG("FAIL: dlopen libgdrapi — install gdrcopy, or "
-                "export PERFTEST_GDRCOPY_LIB=/usr/local/lib/libgdrapi.so.2 "
-                "(and/or: echo /usr/local/lib > /etc/ld.so.conf.d/gdrcopy.conf "
-                "&& ldconfig)");
+        GDR_LOG("no matching %s libgdrapi (check PERFTEST_GDRCOPY_LIB)",
+                runtime == PERFTEST_GPU_RUNTIME_MACA ? "MACA" : "CUDA");
         return -1;
     }
 
@@ -239,28 +225,22 @@ int perftest_gdrcopy_loader_init(void)
 
     g_gdr = g_open();
     if (g_gdr == NULL) {
-        GDR_LOG("FAIL: gdr_open (is gdrdrv loaded? try: lsmod | grep gdrdrv)");
+        GDR_LOG("FAIL: gdr_open for %s", runtime == PERFTEST_GPU_RUNTIME_MACA ? "MACA" : "CUDA");
         dlclose(g_lib);
         g_lib = NULL;
         return -1;
     }
 
-    g_loaded = 1;
+    g_runtime = runtime;
     g_refcnt = 1;
-    GDR_LOG("OK: %s opened, gdr handle ready (BAR map for flag poll)",
-            opened != NULL ? opened : "libgdrapi");
+    GDR_LOG("OK: %s BAR backend loaded", runtime == PERFTEST_GPU_RUNTIME_MACA ? "MACA" : "CUDA");
     return 0;
 }
 
-void perftest_gdrcopy_loader_fini(void)
+static void perftest_gdrcopy_loader_fini(void)
 {
-    if (!g_loaded) {
+    if (g_refcnt == 0 || --g_refcnt > 0)
         return;
-    }
-    if (g_refcnt > 1) {
-        g_refcnt--;
-        return;
-    }
     if (g_gdr != NULL && g_close != NULL) {
         (void)g_close(g_gdr);
         g_gdr = NULL;
@@ -269,8 +249,7 @@ void perftest_gdrcopy_loader_fini(void)
         dlclose(g_lib);
         g_lib = NULL;
     }
-    g_loaded = 0;
-    g_refcnt = 0;
+    g_runtime = PERFTEST_GPU_RUNTIME_AUTO;
     g_open = NULL;
     g_close = NULL;
     g_pin_buffer = NULL;
@@ -280,25 +259,20 @@ void perftest_gdrcopy_loader_fini(void)
     g_unmap = NULL;
 }
 
-int perftest_gdrcopy_is_loaded(void)
-{
-    return g_loaded;
-}
-
-int perftest_gdrcopy_map(void *gpu_va, size_t size, void **out_map_raw,
-                         void **out_cpu_base, perftest_gdr_mh_t *out_mh)
+int perftest_gdrcopy_map(perftest_gpu_runtime_t runtime, void *gpu_va, size_t size,
+                         void **out_map_raw, void **out_cpu_base, perftest_gdr_mh_t *out_mh)
 {
     gdr_mh_t mh = { 0 };
     gdr_info_t info;
     void *map_va = NULL;
-    uint64_t dptr;
+    uint64_t dptr, offset;
     int rc;
 
     if (out_map_raw == NULL || out_cpu_base == NULL || out_mh == NULL ||
         gpu_va == NULL || size == 0) {
         return -1;
     }
-    if (perftest_gdrcopy_loader_init() != 0) {
+    if (perftest_gdrcopy_loader_init(runtime) != 0) {
         return -1;
     }
 
@@ -306,43 +280,38 @@ int perftest_gdrcopy_map(void *gpu_va, size_t size, void **out_map_raw,
     rc = g_pin_buffer(g_gdr, (unsigned long)dptr, size, 0, 0, &mh);
     if (rc != 0) {
         GDR_LOG("FAIL: gdr_pin_buffer dptr=%p size=%zu rc=%d", gpu_va, size, rc);
-        return -1;
+        goto err_close;
     }
 
     rc = g_map(g_gdr, mh, &map_va, size);
     if (rc != 0 || map_va == NULL) {
         GDR_LOG("FAIL: gdr_map dptr=%p size=%zu rc=%d (need GPU-page align)",
                 gpu_va, size, rc);
-        (void)g_unpin_buffer(g_gdr, mh);
-        return -1;
+        goto err_unpin;
     }
 
     memset(&info, 0, sizeof(info));
     rc = g_get_info(g_gdr, mh, &info);
     if (rc != 0) {
         GDR_LOG("FAIL: gdr_get_info rc=%d", rc);
-        (void)g_unmap(g_gdr, mh, map_va, size);
-        (void)g_unpin_buffer(g_gdr, mh);
-        return -1;
+        goto err_unmap;
     }
 
-    /*
-     * MACA does not populate mapped_size in the NVIDIA gdr_info_v2 layout.
-     * The opt-in MACA path relies on the successful gdr_map call.
-     */
-    if (!env_allow_maca_gdrapi() &&
-        (dptr < info.va || dptr + size > info.va + info.mapped_size)) {
-        GDR_LOG("FAIL: dptr=%#llx size=%zu outside mapped [%#llx,+%#llx)",
-                (unsigned long long)dptr, size,
-                (unsigned long long)info.va,
-                (unsigned long long)info.mapped_size);
-        (void)g_unmap(g_gdr, mh, map_va, size);
-        (void)g_unpin_buffer(g_gdr, mh);
-        return -1;
+    if (dptr < info.va)
+        goto err_unmap;
+    offset = dptr - info.va;
+    /* MACA does not report a compatible mapped_size. Use the requested range
+     * only when the returned mapping starts at the allocation address. */
+    if ((runtime == PERFTEST_GPU_RUNTIME_MACA && offset != 0) ||
+        (runtime == PERFTEST_GPU_RUNTIME_CUDA &&
+         (offset > info.mapped_size || size > info.mapped_size - offset))) {
+        GDR_LOG("FAIL: dptr=%#llx size=%zu outside supported BAR range",
+                (unsigned long long)dptr, size);
+        goto err_unmap;
     }
 
     *out_map_raw = map_va;
-    *out_cpu_base = (char *)map_va + (size_t)(dptr - info.va);
+    *out_cpu_base = (char *)map_va + (size_t)offset;
     out_mh->h = mh.h;
 
     GDR_LOG("OK: dptr=%p -> cpu=%p map_raw=%p size=%zu info.va=%#llx "
@@ -352,13 +321,20 @@ int perftest_gdrcopy_map(void *gpu_va, size_t size, void **out_map_raw,
             (unsigned long long)info.mapped_size, info.page_size,
             (unsigned)info.wc_mapping);
     return 0;
+err_unmap:
+    (void)g_unmap(g_gdr, mh, map_va, size);
+err_unpin:
+    (void)g_unpin_buffer(g_gdr, mh);
+err_close:
+    perftest_gdrcopy_loader_fini();
+    return -1;
 }
 
 int perftest_gdrcopy_unmap(void *map_raw, size_t size, perftest_gdr_mh_t mh_in)
 {
     gdr_mh_t mh;
 
-    if (!g_loaded || g_gdr == NULL) {
+    if (g_refcnt == 0 || g_gdr == NULL) {
         return -1;
     }
     mh.h = mh_in.h;
@@ -368,5 +344,6 @@ int perftest_gdrcopy_unmap(void *map_raw, size_t size, perftest_gdr_mh_t mh_in)
     if (g_unpin_buffer != NULL) {
         (void)g_unpin_buffer(g_gdr, mh);
     }
+    perftest_gdrcopy_loader_fini();
     return 0;
 }

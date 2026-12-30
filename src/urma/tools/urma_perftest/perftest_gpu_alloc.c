@@ -52,7 +52,7 @@ static int try_map_gpu_bar(perftest_gpu_buffer_t *out)
     if (out == NULL || out->gpu_ptr == NULL || out->size == 0) {
         return -1;
     }
-    if (perftest_gdrcopy_map(out->gpu_ptr, out->size, &map_raw, &cpu_base,
+    if (perftest_gdrcopy_map(out->runtime, out->gpu_ptr, out->size, &map_raw, &cpu_base,
                              &mh) != 0) {
         GA_LOG("BAR map unavailable, using 1B D2H flag fallback");
         return -1;
@@ -83,16 +83,6 @@ static void unmap_gpu_bar(perftest_gpu_buffer_t *buf)
 
 static int setup_cpu_flag_access(perftest_gpu_buffer_t *out)
 {
-    if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
-        const char *e = getenv("PERFTEST_ALLOW_MACA_GDRAPI");
-        int allow = (e != NULL && e[0] == '1' && e[1] == '\0');
-
-        if (!allow) {
-            GA_LOG("MetaX: skip gdrcopy BAR, 1B mcMemcpy flag fallback");
-            return alloc_cpu_flag_scratch(out);
-        }
-        GA_LOG("MetaX: PERFTEST_ALLOW_MACA_GDRAPI=1 -> try gdrcopy BAR map");
-    }
     if (try_map_gpu_bar(out) == 0) {
         return 0;
     }
@@ -754,23 +744,23 @@ bool perftest_gpu_needs_cpu_flag(const perftest_gpu_buffer_t *buf)
            buf->strategy == PERFTEST_GPU_ALLOC_METAX;
 }
 
-static int gpu_memcpy_d2h(void *host, void *dev, size_t n)
+static int gpu_memcpy_d2h(perftest_gpu_runtime_t runtime, void *host, void *dev, size_t n)
 {
-    if (perftest_metax_is_loaded()) {
+    if (runtime == PERFTEST_GPU_RUNTIME_MACA) {
         return perftest_metax_memcpy_d2h(host, dev, n);
     }
-    if (perftest_cuda_is_loaded()) {
+    if (runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         return perftest_cuda_memcpy_d2h(host, dev, n);
     }
     return -1;
 }
 
-static int gpu_memcpy_h2d(void *dev, const void *host, size_t n)
+static int gpu_memcpy_h2d(perftest_gpu_runtime_t runtime, void *dev, const void *host, size_t n)
 {
-    if (perftest_metax_is_loaded()) {
+    if (runtime == PERFTEST_GPU_RUNTIME_MACA) {
         return perftest_metax_memcpy_h2d(dev, host, n);
     }
-    if (perftest_cuda_is_loaded()) {
+    if (runtime == PERFTEST_GPU_RUNTIME_CUDA) {
         return perftest_cuda_memcpy_h2d(dev, host, n);
     }
     return -1;
@@ -781,7 +771,7 @@ int perftest_gpu_flag_load(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char *
     if (!perftest_gpu_needs_cpu_flag(buf) || gpu_flag_va == NULL || out == NULL) {
         return -1;
     }
-    if (gpu_memcpy_d2h(buf->cpu_flag, gpu_flag_va, 1) != 0) {
+    if (gpu_memcpy_d2h(buf->runtime, buf->cpu_flag, gpu_flag_va, 1) != 0) {
         return -1;
     }
     *out = *(volatile char *)buf->cpu_flag;
@@ -794,7 +784,7 @@ int perftest_gpu_flag_store(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char 
         return -1;
     }
     *(volatile char *)buf->cpu_flag = val;
-    return gpu_memcpy_h2d(gpu_flag_va, buf->cpu_flag, 1);
+    return gpu_memcpy_h2d(buf->runtime, gpu_flag_va, buf->cpu_flag, 1);
 }
 
 void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf)

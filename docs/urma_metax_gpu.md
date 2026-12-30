@@ -29,6 +29,15 @@ MACA Proxy 通过主机内存中转。URMA 注册 Host shadow，MACA 在 GPU 与
 urma_perftest write_bw_gpu --gpu-mode=proxy --gpu-runtime=maca --gpu-device=0 -d <ub_dev>
 ```
 
+## BAR 标志访问
+
+CUDA 和 MACA 的 PeerMem 都默认尝试加载对应的 `libgdrapi.so`。映射成功后，
+`write_lat_gpu` 用 CPU load/store 访问 1 字节标志；映射不可用时，各自用 CUDA 或 MACA 拷贝。
+
+MACA 的库优先从 `MACA_PATH/{lib64,lib}`、`/opt/maca`、`/usr/local/maca` 查找。
+非标准安装可设置 `MACA_PATH` 指向安装根目录，再用 `PERFTEST_GDRCOPY_LIB`
+指定库文件。两种运行时都可用 `PERFTEST_DISABLE_GDRCOPY=1` 禁用 BAR。
+
 ## gdr-verify（读 GPU 内容）
 
 `write_lat_gpu` 的 content verifier 由 **编译开关** 打开，不是 CLI：

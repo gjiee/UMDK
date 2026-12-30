@@ -178,6 +178,29 @@ int perftest_metax_loader_init(void)
     return 0;
 }
 
+/* Some MACA gdrapi releases reference mcMemRemap without declaring a dependency. */
+int perftest_metax_enable_bar_symbols(void)
+{
+    Dl_info info;
+    void *remap;
+    void *global;
+
+    if (!g_loaded)
+        return -1;
+    remap = dlsym(g_lib, "mcMemRemap");
+    if (remap == NULL || dladdr(remap, &info) == 0 || info.dli_fname == NULL)
+        return -1;
+
+    /* Promote the exact loaded library, including custom PERFTEST_METAX_LIB paths. */
+    global = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NOW | RTLD_GLOBAL);
+    if (global == NULL) {
+        MX_LOG("could not export mcMemRemap: %s", dlerror());
+        return -1;
+    }
+    dlclose(global);
+    return 0;
+}
+
 void perftest_metax_loader_fini(void)
 {
     if (g_lib != NULL) {
